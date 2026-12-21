@@ -16,7 +16,8 @@
   },
   "r2_buckets": [
     {
-      "binding": "FILES"
+      "binding": "FILES",
+      "bucket_name": "cf-free-webdav-files"
     }
   ],
   "durable_objects": {
@@ -32,8 +33,5 @@
       "tag": "v1",
       "new_sqlite_classes": ["UsageStore"]
     }
-  ],
-  "triggers": {
-    "crons": ["0 */6 * * *"]
-  }
+  ]
 }
