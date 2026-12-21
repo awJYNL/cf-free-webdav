@@ -34,5 +34,8 @@
       "tag": "v1",
       "new_sqlite_classes": ["UsageStore"]
     }
-  ]
+  ],
+  "triggers": {
+    "crons": ["0 */6 * * *"]
+  }
 }
