@@ -1,5 +1,5 @@
 import type { UsageClient } from "./limited-r2.js";
-import { QuotaExceededError, type UsageState, type UsageSummary } from "./quota.js";
+import { emptyUsageState, QuotaExceededError, R2_FREE_LIMITS, DEFAULT_THRESHOLD_RATIO, type UsageState, type UsageSummary } from "./quota.js";
 import type { ManagedShareRecord, ShareCreateInput, ShareStoreClient } from "../share/record.js";
 import type { GalleryRecord, InboxItemRecord, InboxRecord } from "../features/records.js";
 
@@ -11,6 +11,8 @@ export interface UsageTrendDay {
   blocked: boolean;
 }
 
+const UNAVAILABLE_RESERVATION = "usage-store-unavailable";
+
 export class DOUsageClient implements UsageClient, ShareStoreClient {
   constructor(private readonly namespace: DurableObjectNamespace) {}
 
@@ -19,36 +21,63 @@ export class DOUsageClient implements UsageClient, ShareStoreClient {
   }
 
   async reserve(storageBytes: number, classAOperations: number, classBOperations: number): Promise<string> {
-    const result = await this.post("/reserve", storageBytes, classAOperations, classBOperations);
-    if (!result.reservationId) throw new QuotaExceededError("Usage reservation response is invalid.");
-    return result.reservationId;
+    try {
+      const result = await this.post("/reserve", storageBytes, classAOperations, classBOperations);
+      if (!result.reservationId) return UNAVAILABLE_RESERVATION;
+      return result.reservationId;
+    } catch (error) {
+      // A genuine quota-threshold block still stops writes; a broken or
+      // rate-limited usage store must never take WebDAV down with it.
+      if (error instanceof QuotaExceededError) throw error;
+      return UNAVAILABLE_RESERVATION;
+    }
   }
 
   async commit(storageBytes: number, classAOperations: number, classBOperations: number, reservationId?: string): Promise<void> {
+    if (reservationId === UNAVAILABLE_RESERVATION) return;
     try {
       await this.post("/commit", storageBytes, classAOperations, classBOperations, reservationId);
     } catch {
-      await this.post("/commit", storageBytes, classAOperations, classBOperations, reservationId);
+      // Best effort only: usage accounting (e.g. Durable Objects free-tier
+      // rows-written limit) must not fail the WebDAV operation itself.
     }
   }
 
   async cancel(reservationId: string): Promise<void> {
-    const response = await this.stub.fetch("https://usage/cancel", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ reservationId }),
-    });
-    if (!response.ok) throw new QuotaExceededError("Usage reservation cancellation failed.");
+    if (reservationId === UNAVAILABLE_RESERVATION) return;
+    try {
+      await this.stub.fetch("https://usage/cancel", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reservationId }),
+      });
+    } catch {
+      // Best effort only.
+    }
   }
 
   async release(storageBytes: number, classAOperations: number, classBOperations: number): Promise<void> {
-    await this.post("/release", storageBytes, classAOperations, classBOperations);
+    try {
+      await this.post("/release", storageBytes, classAOperations, classBOperations);
+    } catch {
+      // Best effort only.
+    }
   }
 
   async summary(): Promise<UsageSummary> {
-    const response = await this.stub.fetch("https://usage/summary", { method: "GET" });
-    if (!response.ok) throw new QuotaExceededError("Usage summary request failed.");
-    return (await response.json()) as UsageSummary;
+    try {
+      const response = await this.stub.fetch("https://usage/summary", { method: "GET" });
+      if (!response.ok) throw new Error("Usage summary request failed.");
+      return (await response.json()) as UsageSummary;
+    } catch {
+      return {
+        state: emptyUsageState(new Date()),
+        limits: R2_FREE_LIMITS,
+        thresholdRatio: DEFAULT_THRESHOLD_RATIO,
+        blocked: false,
+        reason: "Usage store unavailable; showing empty estimate.",
+      };
+    }
   }
 
   async reconcileOfficial(): Promise<UsageState> {
@@ -62,10 +91,14 @@ export class DOUsageClient implements UsageClient, ShareStoreClient {
   }
 
   async trend(): Promise<UsageTrendDay[]> {
-    const response = await this.stub.fetch("https://usage/trend", { method: "GET" });
-    if (!response.ok) throw new QuotaExceededError("Usage trend request failed.");
-    const result = (await response.json()) as { days: UsageTrendDay[] };
-    return result.days;
+    try {
+      const response = await this.stub.fetch("https://usage/trend", { method: "GET" });
+      if (!response.ok) throw new Error("Usage trend request failed.");
+      const result = (await response.json()) as { days: UsageTrendDay[] };
+      return result.days;
+    } catch {
+      return [];
+    }
   }
 
   async createShare(input: ShareCreateInput): Promise<void> {
@@ -183,7 +216,7 @@ export class DOUsageClient implements UsageClient, ShareStoreClient {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ storageBytes, classAOperations, classBOperations, reservationId }),
     });
-    if (!response.ok) throw new QuotaExceededError("Usage store request failed.");
+    if (!response.ok) throw new Error("Usage store request failed.");
     const result = (await response.json()) as { ok: boolean; reason?: string; reservationId?: string };
     if (!result.ok) throw new QuotaExceededError(result.reason || "R2 usage threshold reached.");
     return result;
