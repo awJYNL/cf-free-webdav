@@ -36,6 +36,15 @@ interface QuotaReservation extends ReservationRequest {
 export class UsageStore {
   private tableReady = false;
   private stateLock: Promise<void> = Promise.resolve();
+  // Throttled accounting: deltas accumulate in memory and flush at most
+  // once per minute or per 100 commits, so sync clients cannot exhaust
+  // the Durable Objects free-tier daily rows-written quota.
+  private cachedState: UsageState | null = null;
+  private pendingDelta = { storageBytes: 0, classAOperations: 0, classBOperations: 0, count: 0 };
+  private lastFlushAt = 0;
+  private lastSnapshotAt = 0;
+  private reservationsCache: Record<string, QuotaReservation> | null = null;
+  private committedCache = new Map<string, number>();
 
   constructor(
     private readonly state: DurableObjectState,
@@ -179,14 +188,50 @@ export class UsageStore {
   private async ensureCurrentMonth(): Promise<UsageState> {
     const now = new Date();
     const month = monthKey(now);
+    if (this.cachedState && this.cachedState.month === month) return this.cachedState;
     const stored = await this.state.storage.get<UsageState>(STATE_KEY);
-    if (stored && stored.month === month) return stored;
-
+    if (stored && stored.month === month) {
+      this.cachedState = stored;
+      return stored;
+    }
     const fresh = emptyUsageState(now);
+    this.cachedState = fresh;
+    this.pendingDelta = { storageBytes: 0, classAOperations: 0, classBOperations: 0, count: 0 };
     await this.state.storage.put(STATE_KEY, fresh);
-    await this.state.storage.put(RESERVATIONS_KEY, {});
     await this.scheduleMonthReset(now);
     return fresh;
+  }
+
+  private projectedState(state: UsageState): UsageState {
+    return {
+      ...state,
+      storageBytes: Math.max(0, state.storageBytes + this.pendingDelta.storageBytes),
+      classAOperations: Math.max(0, state.classAOperations + this.pendingDelta.classAOperations),
+      classBOperations: Math.max(0, state.classBOperations + this.pendingDelta.classBOperations),
+    };
+  }
+
+  private async flushPending(force = false): Promise<UsageState> {
+    const state = await this.ensureCurrentMonth();
+    const now = Date.now();
+    if (!force && this.pendingDelta.count < 100 && now - this.lastFlushAt < 60_000) {
+      return this.projectedState(state);
+    }
+    if (this.pendingDelta.count === 0) return state;
+    const next = this.projectedState(state);
+    this.pendingDelta = { storageBytes: 0, classAOperations: 0, classBOperations: 0, count: 0 };
+    this.lastFlushAt = now;
+    this.cachedState = next;
+    await this.state.storage.put(STATE_KEY, next);
+    if (now - this.lastSnapshotAt >= 3_600_000) {
+      this.lastSnapshotAt = now;
+      try {
+        this.recordSnapshot(next);
+      } catch {
+        console.error(JSON.stringify({ level: "error", event: "snapshot_record_failed" }));
+      }
+    }
+    return next;
   }
 
   private async scheduleMonthReset(now: Date): Promise<void> {
@@ -198,6 +243,7 @@ export class UsageStore {
   }
 
   private async save(next: UsageState): Promise<void> {
+    this.cachedState = next;
     await this.state.storage.put(STATE_KEY, next);
   }
 
@@ -206,7 +252,7 @@ export class UsageStore {
       return Response.json({ ok: false, reason: "Reservations cannot be negative." }, { status: 400 });
     }
     return this.withStateLock(async () => {
-      const state = await this.ensureCurrentMonth();
+      const state = this.projectedState(await this.ensureCurrentMonth());
       const reservations = await this.currentReservations();
       const pending = sumReservations(reservations);
       const projected: UsageState = {
@@ -223,72 +269,51 @@ export class UsageStore {
 
       const reservationId = crypto.randomUUID();
       reservations[reservationId] = { ...input, expiresAt: Date.now() + RESERVATION_TTL_MS };
-      await this.state.storage.put(RESERVATIONS_KEY, reservations);
       return Response.json({ ok: true, reservationId });
     });
   }
 
   private async commit(input: ReservationRequest): Promise<Response> {
     return this.withStateLock(async () => {
-      await this.ensureCurrentMonth();
-      const reservationId = input.reservationId;
       const now = Date.now();
-      const state = await this.state.storage.transaction(async (transaction) => {
-        const values = await transaction.get([STATE_KEY, RESERVATIONS_KEY, COMMITTED_RESERVATIONS_KEY]);
-        const current = values.get(STATE_KEY) as UsageState | undefined;
-        const reservations = values.get(RESERVATIONS_KEY) as Record<string, QuotaReservation> | undefined || {};
-        const committed = values.get(COMMITTED_RESERVATIONS_KEY) as Record<string, number> | undefined || {};
-        const state = current?.month === monthKey(new Date()) ? current : emptyUsageState(new Date());
-
-        for (const [id, expiresAt] of Object.entries(committed)) {
-          if (expiresAt <= now) delete committed[id];
-        }
-        if (reservationId && committed[reservationId]) return { ...state };
-
-        if (reservationId) {
-          delete reservations[reservationId];
-          committed[reservationId] = now + RESERVATION_TTL_MS;
-        }
-        state.storageBytes = Math.max(0, state.storageBytes + input.storageBytes);
-        state.classAOperations = Math.max(0, state.classAOperations + input.classAOperations);
-        state.classBOperations = Math.max(0, state.classBOperations + input.classBOperations);
-        await transaction.put({
-          [STATE_KEY]: state,
-          [RESERVATIONS_KEY]: reservations,
-          [COMMITTED_RESERVATIONS_KEY]: committed,
-        });
-        return state;
-      });
-      try {
-        this.recordSnapshot(state);
-      } catch {
-        console.error(JSON.stringify({ level: "error", event: "snapshot_record_failed" }));
+      for (const [id, expiresAt] of this.committedCache) {
+        if (expiresAt <= now) this.committedCache.delete(id);
       }
+      const reservationId = input.reservationId;
+      if (reservationId && this.committedCache.has(reservationId)) {
+        return Response.json({ ok: true, state: this.projectedState(await this.ensureCurrentMonth()) });
+      }
+      if (reservationId) {
+        const reservations = await this.currentReservations();
+        delete reservations[reservationId];
+        this.committedCache.set(reservationId, now + RESERVATION_TTL_MS);
+      }
+      this.pendingDelta.storageBytes += input.storageBytes;
+      this.pendingDelta.classAOperations += input.classAOperations;
+      this.pendingDelta.classBOperations += input.classBOperations;
+      this.pendingDelta.count += 1;
+      const state = await this.flushPending();
       return Response.json({ ok: true, state });
     });
   }
 
   private async cancel(input: { reservationId: string }): Promise<Response> {
     return this.withStateLock(async () => {
-      const reservations = await this.currentReservations();
-      await this.state.storage.transaction(async (transaction) => {
-        const committed = await transaction.get<Record<string, number>>(COMMITTED_RESERVATIONS_KEY) || {};
-        if (!committed[input.reservationId]) {
-          delete reservations[input.reservationId];
-          await transaction.put(RESERVATIONS_KEY, reservations);
-        }
-      });
+      if (!this.committedCache.has(input.reservationId)) {
+        const reservations = await this.currentReservations();
+        delete reservations[input.reservationId];
+      }
       return Response.json({ ok: true });
     });
   }
 
   private async release(input: ReservationRequest): Promise<Response> {
     return this.withStateLock(async () => {
-      const state = await this.ensureCurrentMonth();
-      state.storageBytes = Math.max(0, state.storageBytes - input.storageBytes);
-      state.classAOperations = Math.max(0, state.classAOperations - input.classAOperations);
-      state.classBOperations = Math.max(0, state.classBOperations - input.classBOperations);
-      await this.save(state);
+      this.pendingDelta.storageBytes -= input.storageBytes;
+      this.pendingDelta.classAOperations -= input.classAOperations;
+      this.pendingDelta.classBOperations -= input.classBOperations;
+      this.pendingDelta.count += 1;
+      const state = await this.flushPending();
       return Response.json({ ok: true, state });
     });
   }
@@ -352,7 +377,7 @@ export class UsageStore {
 
   private async summary(): Promise<Response> {
     return this.withStateLock(async () => {
-      const state = await this.ensureCurrentMonth();
+      const state = this.projectedState(await this.ensureCurrentMonth());
       const pending = sumReservations(await this.currentReservations());
       const projected: UsageState = {
         ...state,
@@ -394,17 +419,14 @@ export class UsageStore {
   }
 
   private async currentReservations(): Promise<Record<string, QuotaReservation>> {
-    const stored = await this.state.storage.get<Record<string, QuotaReservation>>(RESERVATIONS_KEY) || {};
-    const now = Date.now();
-    let changed = false;
-    for (const [id, reservation] of Object.entries(stored)) {
-      if (!reservation || reservation.expiresAt <= now) {
-        delete stored[id];
-        changed = true;
-      }
+    if (!this.reservationsCache) {
+      this.reservationsCache = await this.state.storage.get<Record<string, QuotaReservation>>(RESERVATIONS_KEY) || {};
     }
-    if (changed) await this.state.storage.put(RESERVATIONS_KEY, stored);
-    return stored;
+    const now = Date.now();
+    for (const [id, reservation] of Object.entries(this.reservationsCache)) {
+      if (!reservation || reservation.expiresAt <= now) delete this.reservationsCache[id];
+    }
+    return this.reservationsCache;
   }
 
   private createShare(input: ShareCreateInput): Response {
