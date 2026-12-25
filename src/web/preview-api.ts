@@ -41,7 +41,7 @@ export async function apiPreview(request: Request, env: Env): Promise<Response> 
     headers.set("accept-ranges", "bytes");
 
     let status = 200;
-    if (object.range) {
+    if (request.headers.has("range") && object.range) {
       const range = object.range;
       const suffixLength = "suffix" in range ? Math.min(range.suffix, object.size) : 0;
       const start = "offset" in range && range.offset !== undefined

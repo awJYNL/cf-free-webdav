@@ -203,7 +203,7 @@ async function handleGet(request: Request, env: Env, path: DavPath): Promise<Res
   headers.set("cache-control", "private, no-store");
 
   let status = 200;
-  if (object.range) {
+  if (request.headers.has("range") && object.range) {
     const range = object.range;
     const suffixLength = "suffix" in range
       ? Math.min(range.suffix, object.size)
